@@ -897,6 +897,25 @@ void AsyncMqttClient::abort() {
   _client.abort();
 }
 
+bool AsyncMqttClient::_finishPacket(size_t written, size_t neededSpace) {
+#if defined(ESP8266)
+  if (written != neededSpace) {
+    // A partly queued packet corrupts the stream: stop writing and close
+    // from the next poll, as this may run inside a message callback
+    // A write that tore the connection down already ran _onDisconnect()
+    if (written != 0 && _client.connected()) {
+      _disconnecting = true;
+      _lastClientActivity = millis();
+      _client.close();
+    }
+    return false;
+  }
+#endif
+  _client.send();
+  _lastClientActivity = millis();
+  return true;
+}
+
 // SUBSCRIBE and UNSUBSCRIBE differ only in the type and the QoS at the end
 uint16_t AsyncMqttClient::_sendTopicPacket(uint8_t packetType, uint8_t flags, const char* topic, uint8_t qos) {
   if (!_connected || _disconnecting) return 0;
@@ -926,19 +945,13 @@ uint16_t AsyncMqttClient::_sendTopicPacket(uint8_t packetType, uint8_t flags, co
   packetIdBytes[1] = packetId & 0xFF;
 
   PacketWriter packet(&_client, neededSpace);
-  packet.add(fixedHeader, 1 + remainingLengthLength);
-  packet.add(packetIdBytes, 2);
-  packet.add(topicLengthBytes, 2);
-  packet.add(topic, topicLength);
-  packet.add(qosByte, qosLength);
-#if defined(ESP8266)
-  if (packet.written() == 0) { SEMAPHORE_GIVE(); return 0; }
-#endif
-  _client.send();
-  _lastClientActivity = millis();
+  // Stop at the first short write so no field is queued without the ones before it
+  packet.add(fixedHeader, 1 + remainingLengthLength) && packet.add(packetIdBytes, 2) &&
+    packet.add(topicLengthBytes, 2) && packet.add(topic, topicLength) && packet.add(qosByte, qosLength);
+  const bool sent = _finishPacket(packet.written(), neededSpace);
 
   SEMAPHORE_GIVE();
-  return packetId;
+  return sent ? packetId : 0;
 }
 
 uint16_t AsyncMqttClient::subscribe(const char* topic, uint8_t qos) {
@@ -1020,24 +1033,10 @@ uint16_t AsyncMqttClient::publish(const char* topic, uint8_t qos, bool retain, c
   for (const auto& field : fields) {
     if (!packet.add(field.data, field.len)) break;
   }
-#if defined(ESP8266)
-  if (packet.written() != neededSpace) {
-    // A partly queued packet corrupts the stream: stop writing and close
-    // from the next poll, as this may run inside a message callback
-    // A write that tore the connection down already ran _onDisconnect()
-    if (packet.written() != 0 && _client.connected()) {
-      _disconnecting = true;
-      _lastClientActivity = millis();
-      _client.close();
-    }
-    SEMAPHORE_GIVE();
-    return 0;
-  }
-#endif
-  _client.send();
-  _lastClientActivity = millis();
+  const bool sent = _finishPacket(packet.written(), neededSpace);
 
   SEMAPHORE_GIVE();
+  if (!sent) return 0;
   if (qos != 0) {
     return packetId;
   } else {
