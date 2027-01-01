@@ -20,6 +20,29 @@ SSL_CTX_PARAMS makeSslParams(const uint8_t* fingerprint) {
 }
 #endif
 
+namespace {
+// Adds the parts of one packet. On ESP8266 each part but the last says that more follows, so that lwIP puts them into
+// one frame. Without it, Nagle can hold the rest of the packet until the broker acknowledges the first part.
+class PacketWriter {
+ public:
+  PacketWriter(AsyncClient* client, size_t packetSize) : _client(client), _left(packetSize) {}
+
+  size_t add(const char* data, size_t len) {
+#if defined(ESP8266)
+    _left -= len;
+    // The ESP8266 transport keeps a reference to the data unless asked to copy it
+    return _client->add(data, len, ASYNC_WRITE_FLAG_COPY | (_left != 0 ? ASYNC_WRITE_FLAG_MORE : 0));
+#else
+    return _client->add(data, len);
+#endif
+  }
+
+ private:
+  AsyncClient* _client;
+  size_t _left;
+};
+}  // namespace
+
 AsyncMqttClient::AsyncMqttClient()
 : _connected(false)
 , _connectPacketNotEnoughSpace(false)
@@ -334,7 +357,8 @@ void AsyncMqttClient::_onConnect(AsyncClient* client) {
     return;
   }
 
-  _client.add(fixedHeader, 1 + remainingLengthLength);
+  PacketWriter packet(&_client, neededSpace);
+  packet.add(fixedHeader, 1 + remainingLengthLength);
 
   // Using a sendbuffer to fix bug setwill on SSL not working
   char sendbuffer[12];
@@ -353,23 +377,23 @@ void AsyncMqttClient::_onConnect(AsyncClient* client) {
   sendbuffer[10] = clientIdLengthBytes[0];
   sendbuffer[11] = clientIdLengthBytes[1];
 
-  _client.add(sendbuffer, 12);
+  packet.add(sendbuffer, 12);
 
-  _client.add(_clientId, clientIdLength);
+  packet.add(_clientId, clientIdLength);
   if (_willTopic != nullptr) {
-    _client.add(willTopicLengthBytes, 2);
-    _client.add(_willTopic, willTopicLength);
+    packet.add(willTopicLengthBytes, 2);
+    packet.add(_willTopic, willTopicLength);
 
-    _client.add(willPayloadLengthBytes, 2);
-    if (_willPayload != nullptr) _client.add(_willPayload, willPayloadLength);
+    packet.add(willPayloadLengthBytes, 2);
+    if (_willPayload != nullptr) packet.add(_willPayload, willPayloadLength);
   }
   if (_username != nullptr) {
-    _client.add(usernameLengthBytes, 2);
-    _client.add(_username, usernameLength);
+    packet.add(usernameLengthBytes, 2);
+    packet.add(_username, usernameLength);
   }
   if (_password != nullptr) {
-    _client.add(passwordLengthBytes, 2);
-    _client.add(_password, passwordLength);
+    packet.add(passwordLengthBytes, 2);
+    packet.add(_password, passwordLength);
   }
   _client.send();
   _lastClientActivity = millis();
@@ -715,18 +739,15 @@ void AsyncMqttClient::_sendAcks() {
 
     AsyncMqttClientInternals::PendingAck pendingAck = _toSendAcks[i];
 
-    char fixedHeader[2];
-    fixedHeader[0] = pendingAck.packetType;
-    fixedHeader[0] = fixedHeader[0] << 4;
-    fixedHeader[0] = fixedHeader[0] | pendingAck.headerFlag;
-    fixedHeader[1] = 2;
+    char packet[4];
+    packet[0] = pendingAck.packetType;
+    packet[0] = packet[0] << 4;
+    packet[0] = packet[0] | pendingAck.headerFlag;
+    packet[1] = 2;
+    packet[2] = pendingAck.packetId >> 8;
+    packet[3] = pendingAck.packetId & 0xFF;
 
-    char packetIdBytes[2];
-    packetIdBytes[0] = pendingAck.packetId >> 8;
-    packetIdBytes[1] = pendingAck.packetId & 0xFF;
-
-    _client.add(fixedHeader, 2);
-    _client.add(packetIdBytes, 2);
+    _client.add(packet, sizeof(packet));
     _client.send();
     // A failed write can tear the connection down, which empties the queue
     if (!_connected) break;
@@ -881,11 +902,12 @@ uint16_t AsyncMqttClient::subscribe(const char* topic, uint8_t qos) {
   packetIdBytes[0] = packetId >> 8;
   packetIdBytes[1] = packetId & 0xFF;
 
-  _client.add(fixedHeader, 1 + remainingLengthLength);
-  _client.add(packetIdBytes, 2);
-  _client.add(topicLengthBytes, 2);
-  _client.add(topic, topicLength);
-  _client.add(qosByte, 1);
+  PacketWriter packet(&_client, neededSpace);
+  packet.add(fixedHeader, 1 + remainingLengthLength);
+  packet.add(packetIdBytes, 2);
+  packet.add(topicLengthBytes, 2);
+  packet.add(topic, topicLength);
+  packet.add(qosByte, 1);
   _client.send();
   _lastClientActivity = millis();
 
@@ -922,10 +944,11 @@ uint16_t AsyncMqttClient::unsubscribe(const char* topic) {
   packetIdBytes[0] = packetId >> 8;
   packetIdBytes[1] = packetId & 0xFF;
 
-  _client.add(fixedHeader, 1 + remainingLengthLength);
-  _client.add(packetIdBytes, 2);
-  _client.add(topicLengthBytes, 2);
-  _client.add(topic, topicLength);
+  PacketWriter packet(&_client, neededSpace);
+  packet.add(fixedHeader, 1 + remainingLengthLength);
+  packet.add(packetIdBytes, 2);
+  packet.add(topicLengthBytes, 2);
+  packet.add(topic, topicLength);
   _client.send();
   _lastClientActivity = millis();
 
@@ -998,15 +1021,11 @@ uint16_t AsyncMqttClient::publish(const char* topic, uint8_t qos, bool retain, c
                 {packetIdBytes, qos != 0 ? 2u : 0u},
                 {payload, payload != nullptr ? payloadLength : 0u}};
   // Stop at the first short write so no field is queued without the ones before it
+  PacketWriter packet(&_client, neededSpace);
   size_t added = 0;
   for (const auto& field : fields) {
     if (field.len == 0) continue;
-#if defined(ESP8266)
-    // The ESP8266 transport keeps a reference to the data unless asked to copy it
-    size_t taken = _client.add(field.data, field.len, ASYNC_WRITE_FLAG_COPY);
-#else
-    size_t taken = _client.add(field.data, field.len);
-#endif
+    size_t taken = packet.add(field.data, field.len);
     added += taken;
     if (taken != field.len) break;
   }
