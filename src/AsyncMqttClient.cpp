@@ -415,6 +415,15 @@ void AsyncMqttClient::_onConnect(AsyncClient* client) {
     packet.add(passwordLengthBytes, 2);
     packet.add(_password, passwordLength);
   }
+#if defined(ESP8266)
+  // Close now instead of waiting for an answer that never comes. A write that tore the connection down has done so.
+  if (packet.written() != neededSpace && _client.connected()) {
+    _connectPacketNotEnoughSpace = true;
+    _client.close(true);
+    SEMAPHORE_GIVE();
+    return;
+  }
+#endif
   _client.send();
   _lastClientActivity = millis();
   SEMAPHORE_GIVE();
