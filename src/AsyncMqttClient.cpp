@@ -734,10 +734,9 @@ void AsyncMqttClient::_sendAcks() {
   uint8_t neededAckSpace = 2 + 2;
 
   SEMAPHORE_TAKE();
-  for (size_t i = 0; i < _toSendAcks.size(); i++) {
-    if (_client.space() < neededAckSpace) break;
-
-    AsyncMqttClientInternals::PendingAck pendingAck = _toSendAcks[i];
+  // In the order the messages came in (MQTT 3.1.1, 4.6)
+  while (!_toSendAcks.empty() && _client.space() >= neededAckSpace) {
+    AsyncMqttClientInternals::PendingAck pendingAck = _toSendAcks.front();
 
     char packet[4];
     packet[0] = pendingAck.packetType;
@@ -752,11 +751,11 @@ void AsyncMqttClient::_sendAcks() {
     // A failed write can tear the connection down, which empties the queue
     if (!_connected) break;
 
-    _toSendAcks.erase(_toSendAcks.begin() + i);
-    _toSendAcks.shrink_to_fit();
+    _toSendAcks.erase(_toSendAcks.begin());
 
     _lastClientActivity = millis();
   }
+  _toSendAcks.shrink_to_fit();
   SEMAPHORE_GIVE();
 }
 
