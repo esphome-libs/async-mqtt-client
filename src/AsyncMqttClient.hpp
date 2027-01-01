@@ -194,4 +194,5 @@ class AsyncMqttClient {
   bool _sendDisconnect();
 
   uint16_t _getNextPacketId();
+  uint16_t _sendTopicPacket(uint8_t packetType, uint8_t flags, const char* topic, uint8_t qos);
 };
