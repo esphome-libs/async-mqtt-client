@@ -21,25 +21,45 @@ SSL_CTX_PARAMS makeSslParams(const uint8_t* fingerprint) {
 #endif
 
 namespace {
-// Adds the parts of one packet. On ESP8266 each part but the last says that more follows, so that lwIP puts them into
-// one frame. Without it, Nagle can hold the rest of the packet until the broker acknowledges the first part.
+// Writes the parts of one packet, which must add up to packetSize. On ESP8266 a small packet goes out in one write, so
+// that lwIP can size its buffer to it. The parts of a larger one are flagged MORE, or Nagle could hold the rest until the
+// broker acknowledges the first.
 class PacketWriter {
  public:
-  PacketWriter(AsyncClient* client, size_t packetSize) : _client(client), _left(packetSize) {}
+  PacketWriter(AsyncClient* client, size_t packetSize) : _client(client), _size(packetSize) {}
 
-  size_t add(const char* data, size_t len) {
+  // Returns false when the transport did not take everything
+  bool add(const char* data, size_t len) {
+    if (len == 0) return true;
 #if defined(ESP8266)
-    _left -= len;
+    size_t pos = _added;
+    _added += len;
+    if (_size <= sizeof(_buffer)) {
+      memcpy(_buffer + pos, data, len);
+      if (_added < _size) return true;
+      data = _buffer;
+      len = _size;
+    }
     // The ESP8266 transport keeps a reference to the data unless asked to copy it
-    return _client->add(data, len, ASYNC_WRITE_FLAG_COPY | (_left != 0 ? ASYNC_WRITE_FLAG_MORE : 0));
+    size_t taken = _client->add(data, len, ASYNC_WRITE_FLAG_COPY | (_added < _size ? ASYNC_WRITE_FLAG_MORE : 0));
 #else
-    return _client->add(data, len);
+    size_t taken = _client->add(data, len);
 #endif
+    _written += taken;
+    return taken == len;
   }
+
+  // Bytes the transport has taken
+  size_t written() const { return _written; }
 
  private:
   AsyncClient* _client;
-  size_t _left;
+  size_t _size;
+  size_t _written{0};
+#if defined(ESP8266)
+  size_t _added{0};
+  char _buffer[128];  // fits a usual state topic with its value
+#endif
 };
 }  // namespace
 
@@ -395,6 +415,15 @@ void AsyncMqttClient::_onConnect(AsyncClient* client) {
     packet.add(passwordLengthBytes, 2);
     packet.add(_password, passwordLength);
   }
+#if defined(ESP8266)
+  // Close now instead of waiting for an answer that never comes. A write that tore the connection down has done so.
+  if (packet.written() != neededSpace && _client.connected()) {
+    _connectPacketNotEnoughSpace = true;
+    _client.close(true);
+    SEMAPHORE_GIVE();
+    return;
+  }
+#endif
   _client.send();
   _lastClientActivity = millis();
   SEMAPHORE_GIVE();
@@ -868,13 +897,31 @@ void AsyncMqttClient::abort() {
   _client.abort();
 }
 
-uint16_t AsyncMqttClient::subscribe(const char* topic, uint8_t qos) {
+bool AsyncMqttClient::_finishPacket(size_t written, size_t neededSpace) {
+#if defined(ESP8266)
+  if (written != neededSpace) {
+    // A partly queued packet corrupts the stream: stop writing and close
+    // from the next poll, as this may run inside a message callback
+    // A write that tore the connection down already ran _onDisconnect()
+    if (written != 0 && _client.connected()) {
+      _disconnecting = true;
+      _lastClientActivity = millis();
+      _client.close();
+    }
+    return false;
+  }
+#endif
+  _client.send();
+  _lastClientActivity = millis();
+  return true;
+}
+
+// SUBSCRIBE and UNSUBSCRIBE differ only in the type and the QoS at the end
+uint16_t AsyncMqttClient::_sendTopicPacket(uint8_t packetType, uint8_t flags, const char* topic, uint8_t qos) {
   if (!_connected || _disconnecting) return 0;
 
   char fixedHeader[5];
-  fixedHeader[0] = AsyncMqttClientInternals::PacketType.SUBSCRIBE;
-  fixedHeader[0] = fixedHeader[0] << 4;
-  fixedHeader[0] = fixedHeader[0] | AsyncMqttClientInternals::HeaderFlag.SUBSCRIBE_RESERVED;
+  fixedHeader[0] = (packetType << 4) | flags;
 
   uint16_t topicLength = strlen(topic);
   char topicLengthBytes[2];
@@ -883,15 +930,11 @@ uint16_t AsyncMqttClient::subscribe(const char* topic, uint8_t qos) {
 
   char qosByte[1];
   qosByte[0] = qos;
+  const size_t qosLength = packetType == AsyncMqttClientInternals::PacketType.SUBSCRIBE ? 1 : 0;
 
-  uint8_t remainingLengthLength = AsyncMqttClientInternals::Helpers::encodeRemainingLength(2 + 2 + topicLength + 1, fixedHeader + 1);
+  uint8_t remainingLengthLength = AsyncMqttClientInternals::Helpers::encodeRemainingLength(2 + 2 + topicLength + qosLength, fixedHeader + 1);
 
-  size_t neededSpace = 0;
-  neededSpace += 1 + remainingLengthLength;
-  neededSpace += 2;
-  neededSpace += 2;
-  neededSpace += topicLength;
-  neededSpace += 1;
+  const size_t neededSpace = 1 + remainingLengthLength + 2 + 2 + topicLength + qosLength;
 
   SEMAPHORE_TAKE(0);
   if (_client.space() < neededSpace) { SEMAPHORE_GIVE(); return 0; }
@@ -902,57 +945,23 @@ uint16_t AsyncMqttClient::subscribe(const char* topic, uint8_t qos) {
   packetIdBytes[1] = packetId & 0xFF;
 
   PacketWriter packet(&_client, neededSpace);
-  packet.add(fixedHeader, 1 + remainingLengthLength);
-  packet.add(packetIdBytes, 2);
-  packet.add(topicLengthBytes, 2);
-  packet.add(topic, topicLength);
-  packet.add(qosByte, 1);
-  _client.send();
-  _lastClientActivity = millis();
+  // Stop at the first short write so no field is queued without the ones before it
+  packet.add(fixedHeader, 1 + remainingLengthLength) && packet.add(packetIdBytes, 2) &&
+    packet.add(topicLengthBytes, 2) && packet.add(topic, topicLength) && packet.add(qosByte, qosLength);
+  const bool sent = _finishPacket(packet.written(), neededSpace);
 
   SEMAPHORE_GIVE();
-  return packetId;
+  return sent ? packetId : 0;
+}
+
+uint16_t AsyncMqttClient::subscribe(const char* topic, uint8_t qos) {
+  return _sendTopicPacket(AsyncMqttClientInternals::PacketType.SUBSCRIBE,
+                          AsyncMqttClientInternals::HeaderFlag.SUBSCRIBE_RESERVED, topic, qos);
 }
 
 uint16_t AsyncMqttClient::unsubscribe(const char* topic) {
-  if (!_connected || _disconnecting) return 0;
-
-  char fixedHeader[5];
-  fixedHeader[0] = AsyncMqttClientInternals::PacketType.UNSUBSCRIBE;
-  fixedHeader[0] = fixedHeader[0] << 4;
-  fixedHeader[0] = fixedHeader[0] | AsyncMqttClientInternals::HeaderFlag.UNSUBSCRIBE_RESERVED;
-
-  uint16_t topicLength = strlen(topic);
-  char topicLengthBytes[2];
-  topicLengthBytes[0] = topicLength >> 8;
-  topicLengthBytes[1] = topicLength & 0xFF;
-
-  uint8_t remainingLengthLength = AsyncMqttClientInternals::Helpers::encodeRemainingLength(2 + 2 + topicLength, fixedHeader + 1);
-
-  size_t neededSpace = 0;
-  neededSpace += 1 + remainingLengthLength;
-  neededSpace += 2;
-  neededSpace += 2;
-  neededSpace += topicLength;
-
-  SEMAPHORE_TAKE(0);
-  if (_client.space() < neededSpace) { SEMAPHORE_GIVE(); return 0; }
-
-  uint16_t packetId = _getNextPacketId();
-  char packetIdBytes[2];
-  packetIdBytes[0] = packetId >> 8;
-  packetIdBytes[1] = packetId & 0xFF;
-
-  PacketWriter packet(&_client, neededSpace);
-  packet.add(fixedHeader, 1 + remainingLengthLength);
-  packet.add(packetIdBytes, 2);
-  packet.add(topicLengthBytes, 2);
-  packet.add(topic, topicLength);
-  _client.send();
-  _lastClientActivity = millis();
-
-  SEMAPHORE_GIVE();
-  return packetId;
+  return _sendTopicPacket(AsyncMqttClientInternals::PacketType.UNSUBSCRIBE,
+                          AsyncMqttClientInternals::HeaderFlag.UNSUBSCRIBE_RESERVED, topic, 0);
 }
 
 uint16_t AsyncMqttClient::publish(const char* topic, uint8_t qos, bool retain, const char* payload, size_t length, bool dup, uint16_t message_id) {
@@ -1021,33 +1030,13 @@ uint16_t AsyncMqttClient::publish(const char* topic, uint8_t qos, bool retain, c
                 {payload, payload != nullptr ? payloadLength : 0u}};
   // Stop at the first short write so no field is queued without the ones before it
   PacketWriter packet(&_client, neededSpace);
-  size_t added = 0;
   for (const auto& field : fields) {
-    if (field.len == 0) continue;
-    size_t taken = packet.add(field.data, field.len);
-    added += taken;
-    if (taken != field.len) break;
+    if (!packet.add(field.data, field.len)) break;
   }
-#if defined(ESP8266)
-  if (added != neededSpace) {
-    // A partly queued packet corrupts the stream: stop writing and close
-    // from the next poll, as this may run inside a message callback
-    // A write that tore the connection down already ran _onDisconnect()
-    if (added != 0 && _client.connected()) {
-      _disconnecting = true;
-      _lastClientActivity = millis();
-      _client.close();
-    }
-    SEMAPHORE_GIVE();
-    return 0;
-  }
-#else
-  (void)added;
-#endif
-  _client.send();
-  _lastClientActivity = millis();
+  const bool sent = _finishPacket(packet.written(), neededSpace);
 
   SEMAPHORE_GIVE();
+  if (!sent) return 0;
   if (qos != 0) {
     return packetId;
   } else {
